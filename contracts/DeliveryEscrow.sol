@@ -1,861 +1,378 @@
+// SPDX-License-Identifier: MIT
 pragma solidity ^0.8.20;
 
-// OpenZeppelin contracts used for admin control and security
-import "@openzeppelin/contracts/access/Ownable.sol";
-import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+// Ready-made, widely used safety code from OpenZeppelin
+import "@openzeppelin/contracts/access/Ownable.sol";          // "only the admin can do this"
+import "@openzeppelin/contracts/utils/ReentrancyGuard.sol";   // stops repeat-withdraw attacks
 
+/// Escrow: the contract holds the money and releases it only when the rules are met.
 contract DeliveryEscrow is Ownable, ReentrancyGuard {
 
-    // penalty and voting constants
-    uint256 public constant LATE_PENALTY_BPS  = 1000;   // 10% penalty
-    uint256 public constant BPS_DENOMINATOR   = 10_000; // denominator for percentage math
-    uint256 public constant MAJORITY_NUMERATOR   = 2;   // 2/3 majority voting
-    uint256 public constant MAJORITY_DENOMINATOR = 3;
+    // ---------- Fixed rules ----------
+    uint256 public constant LATE_PENALTY_BPS = 1000;     // 1000 basis points = 10%
+    uint256 public constant BPS_DENOMINATOR  = 10_000;   // 10000 basis points = 100%
+    uint256 public constant CONFIRM_WINDOW   = 3 days;   // buyer's time to confirm or dispute
+    uint256 public constant DELIVERY_GRACE   = 7 days;   // after this, an undelivered order can be refunded
+    uint256 public constant DISPUTE_WINDOW   = 7 days;   // after this, admin can settle a stuck dispute
 
-    // lifecycle of an order
-    enum OrderStatus {
-        Pending,        // order created but no driver yet
-        Active,         // driver assigned and delivery ongoing
-        Delivered,      // driver submitted delivery proof
-        Confirmed,      // buyer confirmed delivery
-        Completed,      // payments settled
-        Disputed,       // buyer raised dispute
-        DamageReported, // buyer reported damage
-        Cancelled       // order cancelled
-    }
+    // Stages of an order
+    enum OrderStatus { Pending, Active, Delivered, Completed, Disputed, Cancelled }
 
-    // possible delay reasons submitted by driver
-    enum ExceptionType {
-        TrafficDelay,
-        InternetOutage,
-        Accident,
-        TyrePuncture,
-        MedicalEmergency
-    }
+    // Reasons a driver can give for a delay
+    enum ExceptionType { TrafficDelay, InternetOutage, Accident, TyrePuncture, MedicalEmergency }
 
-    // voting progress
-    enum VoteStatus {
-        NotStarted,
-        Pending,
-        Approved,
-        Rejected
-    }
-
-    // who paid the delivery charge
-    enum PaymentPayer {
-        Seller,
-        Buyer
-    }
-
-    // main order data stored on-chain
     struct Order {
-        uint256         orderId;
         address payable seller;
         address payable buyer;
         address payable driver;
-        uint256         productAmount;
-        uint256         deliveryCharge;
-        PaymentPayer    deliveryPayer;
-        uint256         createdAt;
-        uint256         deadline;
-        string          deliveryProofHash;
-        string          gpsCoordinates;
-        OrderStatus     status;
-        bool            isLate;
-        bool            driverAcceptedPenalty;
+        uint256 price;               // product price, paid by the BUYER
+        uint256 deliveryFee;         // agreed when the order is created
+        uint256 deadline;            // latest on-time delivery
+        uint256 deliveredAt;         // when the driver submitted proof
+        string  deliveryProofHash;   // fingerprint of the proof file (IPFS)
+        string  gpsCoordinates;
+        OrderStatus status;
+        bool sellerPaysDelivery;
+        bool buyerPaid;
+        bool isLate;
     }
 
-    // voting record used for disputes, damage, and exceptions
-    struct VoteRecord {
-        uint256     approveCount;
-        uint256     rejectCount;
-        VoteStatus  status;
-        uint256     aiCertaintyScore;
-        bool        aiScoreSubmitted;
+    // One round of verifier voting
+    struct Vote {
+        uint256 approvals;
+        uint256 rejections;
+        bool    decided;
+        uint256 aiScore;             // advice for verifiers only, does not decide anything
+        bool    aiScoreSubmitted;
         mapping(address => bool) hasVoted;
     }
 
-    // exception submitted by driver
-    struct Exception {
-        uint256         orderId;
-        ExceptionType   exceptionType;
-        string          proofHash;
-        string          gpsCoordinates;
-        uint256         submittedAt;
-        VoteRecord      vote;
-        bool            resolved;
-        bool            approved;
+    // A driver's delay claim
+    struct DelayClaim {
+        ExceptionType reason;
+        string proofHash;
+        string gpsCoordinates;
+        bool   submitted;
+        bool   approved;
     }
 
-    // incremental order counter
-    uint256 private _nextOrderId;
+    uint256 public totalOrders;
+    mapping(uint256 => Order) private orders;       // read with getOrder()
+    mapping(uint256 => DelayClaim) public delayClaims;
+    mapping(uint256 => Vote) private delayVotes;
+    mapping(uint256 => Vote) private disputeVotes;
+    mapping(uint256 => uint256) public disputedAt;
 
-    // core storage mappings
-    mapping(uint256 => Order)     public orders;
-    mapping(uint256 => VoteRecord) internal _disputeVotes;
-    mapping(uint256 => VoteRecord) internal _damageVotes;
-    mapping(uint256 => Exception) internal orderExceptions;
-
-    // driver statistics tracking
+    // Driver record
     mapping(address => uint256) public driverReputation;
     mapping(address => uint256) public driverTotalDeliveries;
     mapping(address => uint256) public driverLateDeliveries;
 
-    // verifier management
-    mapping(address => bool)    public isVerifier;
-    uint256                     public verifierCount;
+    // People allowed to vote, and the AI service address
+    mapping(address => bool) public isVerifier;
+    uint256 public verifierCount;
+    address public aiOracle;
 
-    // AI oracle address
-    address                     public aiOracle;
-
-    // order lifecycle events
-    event OrderCreated(uint256 indexed orderId, address indexed seller, uint256 productAmount, uint256 deliveryCharge, uint256 deadline);
-    event BuyerDeliveryChargePaid(uint256 indexed orderId, address indexed buyer, uint256 amount);
+    // Events are logs that the app can listen to
+    event OrderCreated(uint256 indexed orderId, address indexed seller, address indexed buyer);
+    event OrderPaid(uint256 indexed orderId, uint256 amount);
     event DriverAssigned(uint256 indexed orderId, address indexed driver);
-    event DeliveryProofSubmitted(uint256 indexed orderId, address indexed driver, string ipfsHash, string gps, bool isLate);
-    event DeliveryConfirmed(uint256 indexed orderId, address indexed buyer);
-    event PaymentsSettled(uint256 indexed orderId, uint256 sellerPayout, uint256 driverPayout, uint256 penaltyRefund, address penaltyRefundTo);
-    event OrderCancelled(uint256 indexed orderId);
+    event DeliveryProofSubmitted(uint256 indexed orderId, string proofHash, bool isLate);
+    event PaymentsSettled(uint256 indexed orderId, uint256 sellerPayout, uint256 driverPayout, uint256 penalty);
+    event OrderRefunded(uint256 indexed orderId);
+    event DelayClaimed(uint256 indexed orderId, ExceptionType reason);
+    event DisputeRaised(uint256 indexed orderId);
+    event AIScoreSubmitted(uint256 indexed orderId, bool isDispute, uint256 score);
+    event VoteCast(uint256 indexed orderId, address indexed verifier, bool isDispute, bool approve);
+    event VoteDecided(uint256 indexed orderId, bool isDispute, bool approved);
 
-    // late penalty related events
-    event DriverAcceptedLatePenalty(uint256 indexed orderId, address indexed driver);
-    event LatePenaltyApplied(uint256 indexed orderId, uint256 penaltyAmount, address refundedTo);
-
-    // exception events
-    event ExceptionSubmitted(uint256 indexed orderId, ExceptionType exceptionType, string proofHash, string gps);
-    event ExceptionResolved(uint256 indexed orderId, bool approved, uint256 newDeadline);
-
-    // dispute events
-    event DisputeRaised(uint256 indexed orderId, address indexed raisedBy);
-    event DisputeResolved(uint256 indexed orderId, bool releasedToDriver);
-
-    // damage reporting events
-    event DamageReported(uint256 indexed orderId, address indexed buyer, string proofHash);
-    event DamageResolved(uint256 indexed orderId, bool refundedToBuyer);
-
-    // AI and voting events
-    event AICertaintyScoreSubmitted(uint256 indexed orderId, string voteContext, uint256 score);
-    event VoteCast(uint256 indexed orderId, string voteContext, address indexed verifier, bool approve);
-    event VoteThresholdReached(uint256 indexed orderId, string voteContext, bool approved);
-
-    // admin actions
-    event VerifierAdded(address indexed verifier);
-    event VerifierRemoved(address indexed verifier);
-    event AIOracleSet(address indexed oracle);
-    event ReputationUpdated(address indexed driver, uint256 newScore);
-
-    // ensures only seller of that order can call
-    modifier onlySeller(uint256 orderId) {
-        require(msg.sender == orders[orderId].seller, "Escrow: not the seller");
-        _;
-    }
-
-    // ensures only buyer
-    modifier onlyBuyer(uint256 orderId) {
-        require(msg.sender == orders[orderId].buyer, "Escrow: not the buyer");
-        _;
-    }
-
-    // ensures only assigned driver
-    modifier onlyDriver(uint256 orderId) {
-        require(msg.sender == orders[orderId].driver, "Escrow: not the assigned driver");
-        _;
-    }
-
-    // used when buyer OR seller can call
-    modifier onlyBuyerOrSeller(uint256 orderId) {
-        require(
-            msg.sender == orders[orderId].buyer || msg.sender == orders[orderId].seller,
-            "Escrow: not buyer or seller"
-        );
-        _;
-    }
-
-    // ensures correct order state
-    modifier inStatus(uint256 orderId, OrderStatus expected) {
-        require(orders[orderId].status == expected, "Escrow: invalid status for this action");
-        _;
-    }
-
-    // verifier-only modifier
-    modifier onlyVerifier() {
-        require(isVerifier[msg.sender], "Escrow: not an approved verifier");
-        _;
-    }
-
-    // AI oracle modifier
-    modifier onlyAIOracle() {
-        require(msg.sender == aiOracle, "Escrow: not the AI oracle");
-        _;
-    }
-
-    // ensures minimum verifiers exist
-    modifier requiresMinVerifiers() {
-        require(verifierCount >= 3, "Escrow: minimum 3 verifiers required");
-        _;
-    }
-
-    // contract deployer becomes owner
+    // The person who deploys the contract becomes admin
     constructor() Ownable(msg.sender) {}
 
-    // admin adds a verifier
+    // Checks that the order is at the right stage
+    modifier inStatus(uint256 orderId, OrderStatus expected) {
+        require(orders[orderId].status == expected, "Wrong order status");
+        _;
+    }
+
+    // Voting needs at least 3 verifiers
+    modifier canVote() {
+        require(isVerifier[msg.sender], "Not a verifier");
+        require(verifierCount >= 3, "Need 3 verifiers");
+        _;
+    }
+
+    // ---------- Admin setup ----------
     function addVerifier(address verifier) external onlyOwner {
-        require(verifier != address(0), "Escrow: zero address");
-        require(!isVerifier[verifier], "Escrow: already a verifier");
+        require(verifier != address(0) && !isVerifier[verifier], "Invalid verifier");
         isVerifier[verifier] = true;
         verifierCount++;
-        emit VerifierAdded(verifier);
     }
 
-    // admin removes a verifier
     function removeVerifier(address verifier) external onlyOwner {
-        require(isVerifier[verifier], "Escrow: not a verifier");
+        require(isVerifier[verifier], "Not a verifier");
         isVerifier[verifier] = false;
         verifierCount--;
-        emit VerifierRemoved(verifier);
     }
 
-    // set AI oracle address
     function setAIOracle(address oracle) external onlyOwner {
-        require(oracle != address(0), "Escrow: zero address");
+        require(oracle != address(0), "Zero address");
         aiOracle = oracle;
-        emit AIOracleSet(oracle);
     }
 
-    // admin assigns driver once order is funded
+    // ---------- Step 1: seller creates the order ----------
+    // Seller sends money only if the seller is paying for delivery
+    function createOrder(
+        address payable buyer,
+        uint256 price,
+        uint256 deliveryFee,
+        uint256 deadline,
+        bool sellerPaysDelivery
+    ) external payable returns (uint256 orderId) {
+        require(buyer != address(0) && buyer != msg.sender, "Invalid buyer");
+        require(price > 0 && deliveryFee > 0, "Amounts must be above 0");
+        require(deadline > block.timestamp, "Deadline in past");
+        require(msg.value == (sellerPaysDelivery ? deliveryFee : 0), "Wrong amount sent");
+
+        orderId = totalOrders++;
+        Order storage o = orders[orderId];
+        o.seller = payable(msg.sender);
+        o.buyer = buyer;
+        o.price = price;
+        o.deliveryFee = deliveryFee;
+        o.deadline = deadline;
+        o.sellerPaysDelivery = sellerPaysDelivery;
+
+        emit OrderCreated(orderId, msg.sender, buyer);
+    }
+
+    // ---------- Step 2: buyer pays the exact amount ----------
+    function payOrder(uint256 orderId) external payable inStatus(orderId, OrderStatus.Pending) {
+        Order storage o = orders[orderId];
+        require(msg.sender == o.buyer, "Not the buyer");
+        require(!o.buyerPaid, "Already paid");
+        require(block.timestamp < o.deadline, "Order expired");
+
+        uint256 due = o.price + (o.sellerPaysDelivery ? 0 : o.deliveryFee);
+        require(msg.value == due, "Wrong amount sent");   // no more 1-wei payments
+
+        o.buyerPaid = true;
+        emit OrderPaid(orderId, msg.value);
+    }
+
+    // ---------- Step 3: admin assigns a driver ----------
     function assignDriver(uint256 orderId, address payable driver)
-        external
-        onlyOwner
+        external onlyOwner inStatus(orderId, OrderStatus.Pending)
     {
-        Order storage order = orders[orderId];
+        Order storage o = orders[orderId];
+        require(o.buyerPaid, "Buyer has not paid");
+        require(driver != address(0) && driver != o.seller && driver != o.buyer, "Invalid driver");
 
-        require(order.status == OrderStatus.Pending, "Escrow: order not pending");
-        require(driver != address(0), "Escrow: zero address");
-        require(driver != order.seller, "Escrow: driver cannot be seller");
-        require(driver != order.buyer,  "Escrow: driver cannot be buyer");
-
-        require(order.deliveryCharge > 0, "Escrow: delivery charge not yet paid");
-
-        order.driver = driver;
-        order.status = OrderStatus.Active;
+        o.driver = driver;
+        o.status = OrderStatus.Active;
         driverTotalDeliveries[driver]++;
-
         emit DriverAssigned(orderId, driver);
     }
 
-    // admin can cancel pending order and refund seller
-    function cancelOrder(uint256 orderId)
-        external
-        nonReentrant
-        onlyOwner
-        inStatus(orderId, OrderStatus.Pending)
+    // ---------- Step 4: driver submits proof ----------
+    function submitDeliveryProof(uint256 orderId, string calldata proofHash, string calldata gps)
+        external inStatus(orderId, OrderStatus.Active)
     {
-        Order storage order = orders[orderId];
-        order.status = OrderStatus.Cancelled;
+        Order storage o = orders[orderId];
+        require(msg.sender == o.driver, "Not the driver");
+        require(bytes(proofHash).length > 0 && bytes(gps).length > 0, "Proof and GPS needed");
 
-        uint256 totalRefund = order.productAmount + order.deliveryCharge;
-        order.productAmount  = 0;
-        order.deliveryCharge = 0;
-
-        order.seller.transfer(totalRefund);
-
-        emit OrderCancelled(orderId);
+        o.deliveryProofHash = proofHash;
+        o.gpsCoordinates = gps;
+        o.deliveredAt = block.timestamp;
+        o.isLate = block.timestamp > o.deadline;
+        o.status = OrderStatus.Delivered;
+        emit DeliveryProofSubmitted(orderId, proofHash, o.isLate);
     }
 
-    // seller creates an order and locks funds
-    function createOrder(
-        address payable buyerAddress,
-        uint256 deliveryCharge,
-        uint256 deadline,
-        bool sellerPaysDelivery
-    )
-        external
-        payable
-        nonReentrant
-        returns (uint256 orderId)
-    {
-        require(buyerAddress != address(0),          "Escrow: invalid buyer");
-        require(buyerAddress != msg.sender,          "Escrow: seller cannot be buyer");
-        require(deadline > block.timestamp,          "Escrow: deadline in past");
-        require(deliveryCharge > 0,                  "Escrow: delivery charge must be > 0");
-
-        uint256 productAmount;
-
-        // calculate product payment depending on who pays delivery
-        if (sellerPaysDelivery) {
-            require(msg.value > deliveryCharge,      "Escrow: insufficient payment");
-            productAmount = msg.value - deliveryCharge;
-        } else {
-            require(msg.value > 0,                   "Escrow: product payment required");
-            productAmount = msg.value;
-        }
-
-        // generate next order id
-        orderId = _nextOrderId++;
-
-        // store order details
-        orders[orderId] = Order({
-            orderId:               orderId,
-            seller:                payable(msg.sender),
-            buyer:                 buyerAddress,
-            driver:                payable(address(0)),
-            productAmount:         productAmount,
-            deliveryCharge:        sellerPaysDelivery ? deliveryCharge : 0,
-            deliveryPayer:         sellerPaysDelivery ? PaymentPayer.Seller : PaymentPayer.Buyer,
-            createdAt:             block.timestamp,
-            deadline:              deadline,
-            deliveryProofHash:     "",
-            gpsCoordinates:        "",
-            status:                OrderStatus.Pending,
-            isLate:                false,
-            driverAcceptedPenalty: false
-        });
-
-        emit OrderCreated(orderId, msg.sender, productAmount, deliveryCharge, deadline);
-    }
-
-    // buyer pays delivery charge if seller didn't
-    function payDeliveryCharge(uint256 orderId)
-        external
-        payable
-        nonReentrant
-        onlyBuyer(orderId)
-        inStatus(orderId, OrderStatus.Pending)
-    {
-        Order storage order = orders[orderId];
-
-        require(order.deliveryPayer == PaymentPayer.Buyer, "Escrow: seller already paid delivery");
-        require(order.deliveryCharge == 0,                 "Escrow: delivery charge already paid");
-        require(msg.value > 0,                             "Escrow: must send delivery charge");
-
-        order.deliveryCharge = msg.value;
-
-        emit BuyerDeliveryChargePaid(orderId, msg.sender, msg.value);
-    }
-
-    // driver submits delivery proof (IPFS + GPS)
-    function submitDeliveryProof(
-        uint256 orderId,
-        string calldata ipfsHash,
-        string calldata gpsCoordinates
-    )
-        external
-        onlyDriver(orderId)
-        inStatus(orderId, OrderStatus.Active)
-    {
-        require(bytes(ipfsHash).length > 0,       "Escrow: IPFS hash empty");
-        require(bytes(gpsCoordinates).length > 0, "Escrow: GPS empty");
-
-        Order storage order = orders[orderId];
-
-        bool late = block.timestamp > order.deadline;
-
-        order.deliveryProofHash = ipfsHash;
-        order.gpsCoordinates    = gpsCoordinates;
-        order.isLate            = late;
-        order.status            = OrderStatus.Delivered;
-
-        emit DeliveryProofSubmitted(orderId, msg.sender, ipfsHash, gpsCoordinates, late);
-    }
-
-    // driver accepts late penalty
-    function acceptLatePenalty(uint256 orderId)
-        external
-        nonReentrant
-        onlyDriver(orderId)
-        inStatus(orderId, OrderStatus.Delivered)
-    {
-        Order storage order = orders[orderId];
-
-        require(order.isLate, "Escrow: delivery was not late");
-
-        order.driverAcceptedPenalty = true;
-
-        driverLateDeliveries[order.driver]++;
-
-        emit DriverAcceptedLatePenalty(orderId, msg.sender);
-    }
-
-    // buyer confirms delivery and triggers payment settlement
+    // ---------- Step 5: money is released ----------
+    // Normal path: buyer confirms
     function confirmDelivery(uint256 orderId)
-        external
-        nonReentrant
-        onlyBuyer(orderId)
-        inStatus(orderId, OrderStatus.Delivered)
+        external nonReentrant inStatus(orderId, OrderStatus.Delivered)
     {
-        Order storage order = orders[orderId];
-
-        order.status = OrderStatus.Confirmed;
-
-        _settleAllPayments(orderId);
-
-        emit DeliveryConfirmed(orderId, msg.sender);
+        Order storage o = orders[orderId];
+        require(msg.sender == o.buyer, "Not the buyer");
+        // Wait for the delay vote, but never longer than the confirm window
+        bool votePending = delayClaims[orderId].submitted && !delayVotes[orderId].decided;
+        require(!votePending || block.timestamp > o.deliveredAt + CONFIRM_WINDOW, "Delay vote pending");
+        _settle(orderId);
     }
 
-   /* // buyer raises dispute
-    function raiseDispute(uint256 orderId)
-        external
-        onlyBuyer(orderId)
-        inStatus(orderId, OrderStatus.Delivered)
+    // Buyer stayed silent: seller or driver can release the money
+    function claimAfterTimeout(uint256 orderId)
+        external nonReentrant inStatus(orderId, OrderStatus.Delivered)
     {
-        orders[orderId].status = OrderStatus.Disputed;
-
-        _disputeVotes[orderId].approveCount    = 0;
-        _disputeVotes[orderId].rejectCount     = 0;
-        _disputeVotes[orderId].status          = VoteStatus.Pending;
-        _disputeVotes[orderId].aiScoreSubmitted = false;
-
-        emit DisputeRaised(orderId, msg.sender);
-    }*/
-
-    /* // buyer reports damaged item
-    function reportDamagedItem(
-        uint256 orderId,
-        string calldata proofHash
-    )
-        external
-        onlyBuyer(orderId)
-        inStatus(orderId, OrderStatus.Confirmed)
-    {
-        require(bytes(proofHash).length > 0, "Escrow: damage proof required");
-
-        orders[orderId].status = OrderStatus.DamageReported;
-
-        _damageVotes[orderId].approveCount     = 0;
-        _damageVotes[orderId].rejectCount      = 0;
-        _damageVotes[orderId].status           = VoteStatus.Pending;
-        _damageVotes[orderId].aiScoreSubmitted  = false;
-
-        emit DamageReported(orderId, msg.sender, proofHash);
-    }*/
-
-    // driver submits exception claim (traffic, accident etc)
-    function submitException(
-        uint256 orderId,
-        ExceptionType exceptionType,
-        string calldata proofHash,
-        string calldata gpsCoordinates
-    )
-        external
-        onlyDriver(orderId)
-        inStatus(orderId, OrderStatus.Active)
-        requiresMinVerifiers
-    {
-        require(bytes(proofHash).length > 0,       "Escrow: proof required");
-        require(bytes(gpsCoordinates).length > 0,  "Escrow: GPS required");
-
-        require(
-            orderExceptions[orderId].submittedAt == 0,
-            "Escrow: exception already submitted"
-        );
-
-        orderExceptions[orderId].orderId        = orderId;
-        orderExceptions[orderId].exceptionType  = exceptionType;
-        orderExceptions[orderId].proofHash      = proofHash;
-        orderExceptions[orderId].gpsCoordinates = gpsCoordinates;
-        orderExceptions[orderId].submittedAt    = block.timestamp;
-        orderExceptions[orderId].resolved       = false;
-        orderExceptions[orderId].approved       = false;
-
-        orderExceptions[orderId].vote.approveCount     = 0;
-        orderExceptions[orderId].vote.rejectCount      = 0;
-        orderExceptions[orderId].vote.status           = VoteStatus.Pending;
-        orderExceptions[orderId].vote.aiScoreSubmitted = false;
-
-        emit ExceptionSubmitted(orderId, exceptionType, proofHash, gpsCoordinates);
+        Order storage o = orders[orderId];
+        require(msg.sender == o.seller || msg.sender == o.driver, "Not seller or driver");
+        require(block.timestamp > o.deliveredAt + CONFIRM_WINDOW, "Too early");
+        _settle(orderId);
     }
 
-    // AI submits dispute score
-    function submitAIDisputeScore(uint256 orderId, uint256 certaintyScore)
-        external
-        onlyAIOracle
-        inStatus(orderId, OrderStatus.Disputed)
-        requiresMinVerifiers
+    // ---------- Refunds ----------
+    // Before a driver is assigned
+    function cancelOrder(uint256 orderId)
+        external nonReentrant inStatus(orderId, OrderStatus.Pending)
     {
-        require(certaintyScore <= 100, "Escrow: score must be 0-100");
-
-        require(!_disputeVotes[orderId].aiScoreSubmitted, "Escrow: score already submitted");
-
-        _disputeVotes[orderId].aiCertaintyScore  = certaintyScore;
-        _disputeVotes[orderId].aiScoreSubmitted  = true;
-
-        emit AICertaintyScoreSubmitted(orderId, "dispute", certaintyScore);
+        Order storage o = orders[orderId];
+        require(msg.sender == o.seller || msg.sender == o.buyer || msg.sender == owner(), "Not allowed");
+        _refund(orderId);
     }
 
-    // AI submits exception score
-    function submitAIExceptionScore(uint256 orderId, uint256 certaintyScore)
-        external
-        onlyAIOracle
-        requiresMinVerifiers
+    // Driver never delivered
+    function refundUndelivered(uint256 orderId)
+        external nonReentrant inStatus(orderId, OrderStatus.Active)
     {
-        require(orderExceptions[orderId].submittedAt > 0, "Escrow: no exception");
-        require(certaintyScore <= 100, "Escrow: score must be 0-100");
-
-        require(!orderExceptions[orderId].vote.aiScoreSubmitted, "Escrow: score already submitted");
-
-        orderExceptions[orderId].vote.aiCertaintyScore = certaintyScore;
-        orderExceptions[orderId].vote.aiScoreSubmitted = true;
-
-        emit AICertaintyScoreSubmitted(orderId, "exception", certaintyScore);
+        Order storage o = orders[orderId];
+        require(msg.sender == o.seller || msg.sender == o.buyer, "Not seller or buyer");
+        require(block.timestamp > o.deadline + DELIVERY_GRACE, "Too early");
+        _refund(orderId);
     }
 
- /*   // AI submits damage verification score
-    function submitAIDamageScore(uint256 orderId, uint256 certaintyScore)
-        external
-        onlyAIOracle
-        inStatus(orderId, OrderStatus.DamageReported)
-        requiresMinVerifiers
+    // ---------- Delay claims ----------
+    function submitDelayClaim(uint256 orderId, ExceptionType reason, string calldata proofHash, string calldata gps)
+        external inStatus(orderId, OrderStatus.Active)
     {
-        require(certaintyScore <= 100, "Escrow: score must be 0-100");
+        require(msg.sender == orders[orderId].driver, "Not the driver");
+        require(!delayClaims[orderId].submitted, "Already claimed");
+        require(bytes(proofHash).length > 0 && bytes(gps).length > 0, "Proof and GPS needed");
 
-        require(!_damageVotes[orderId].aiScoreSubmitted, "Escrow: score already submitted");
-
-        _damageVotes[orderId].aiCertaintyScore = certaintyScore;
-        _damageVotes[orderId].aiScoreSubmitted = true;
-
-        emit AICertaintyScoreSubmitted(orderId, "damage", certaintyScore);
-    }*/
-
-    // verifiers vote on disputes
-    function castDisputeVote(uint256 orderId, bool approveDriver)
-        external
-        nonReentrant
-        onlyVerifier
-        inStatus(orderId, OrderStatus.Disputed)
-    {
-        VoteRecord storage vr = _disputeVotes[orderId];
-
-        require(vr.aiScoreSubmitted, "Escrow: waiting for AI score");
-        require(vr.status == VoteStatus.Pending, "Escrow: dispute already resolved");
-        require(!vr.hasVoted[msg.sender], "Escrow: already voted");
-
-        vr.hasVoted[msg.sender] = true;
-
-        if (approveDriver) {
-            vr.approveCount++;
-        } else {
-            vr.rejectCount++;
-        }
-
-        emit VoteCast(orderId, "dispute", msg.sender, approveDriver);
-
-        uint256 threshold = _majorityThreshold();
-
-        if (vr.approveCount >= threshold) {
-            vr.status = VoteStatus.Approved;
-
-            emit VoteThresholdReached(orderId, "dispute", true);
-
-            _executeDisputeRelease(orderId, true);
-
-        } else if (vr.rejectCount >= threshold) {
-            vr.status = VoteStatus.Rejected;
-
-            emit VoteThresholdReached(orderId, "dispute", false);
-
-            _executeDisputeRelease(orderId, false);
-        }
+        delayClaims[orderId] = DelayClaim(reason, proofHash, gps, true, false);
+        emit DelayClaimed(orderId, reason);
     }
 
-    // verifiers vote on exception claims
-    function castExceptionVote(uint256 orderId, bool approve)
-        external
-        onlyVerifier
-    {
-        Exception storage ex = orderExceptions[orderId];
+    function voteOnDelay(uint256 orderId, bool approve) external canVote {
+        Order storage o = orders[orderId];
+        require(delayClaims[orderId].submitted, "No claim");
+        require(o.status == OrderStatus.Active || o.status == OrderStatus.Delivered, "Voting closed");
 
-        require(ex.submittedAt > 0, "Escrow: no exception");
+        (bool decided, bool approved) = _castVote(delayVotes[orderId], approve);
+        emit VoteCast(orderId, msg.sender, false, approve);
+        if (!decided) return;
 
-        require(ex.vote.aiScoreSubmitted, "Escrow: waiting for AI score");
-
-        require(ex.vote.status == VoteStatus.Pending, "Escrow: exception already resolved");
-
-        require(!ex.vote.hasVoted[msg.sender], "Escrow: already voted");
-
-        ex.vote.hasVoted[msg.sender] = true;
-
-        if (approve) {
-            ex.vote.approveCount++;
-        } else {
-            ex.vote.rejectCount++;
+        if (approved) {
+            delayClaims[orderId].approved = true;
+            o.deadline += 2 hours;   // give the driver extra time
+            // If already delivered, check again against the new deadline
+            if (o.status == OrderStatus.Delivered) o.isLate = o.deliveredAt > o.deadline;
         }
-
-        emit VoteCast(orderId, "exception", msg.sender, approve);
-
-        uint256 threshold = _majorityThreshold();
-
-        if (ex.vote.approveCount >= threshold) {
-
-            ex.vote.status  = VoteStatus.Approved;
-
-            ex.resolved     = true;
-
-            ex.approved     = true;
-
-            // extend delivery deadline if exception accepted
-            orders[orderId].deadline += 2 hours;
-
-            orders[orderId].isLate    = false;
-
-            emit VoteThresholdReached(orderId, "exception", true);
-
-            emit ExceptionResolved(orderId, true, orders[orderId].deadline);
-
-        } else if (ex.vote.rejectCount >= threshold) {
-
-            ex.vote.status = VoteStatus.Rejected;
-
-            ex.resolved    = true;
-
-            ex.approved    = false;
-
-            emit VoteThresholdReached(orderId, "exception", false);
-
-            emit ExceptionResolved(orderId, false, orders[orderId].deadline);
-        }
+        emit VoteDecided(orderId, false, approved);
     }
 
-/*  // verifiers vote on damage claims
-    function castDamageVote(uint256 orderId, bool approve)
-        external
-        nonReentrant
-        onlyVerifier
-        inStatus(orderId, OrderStatus.DamageReported)
+    // ---------- Disputes ----------
+    function raiseDispute(uint256 orderId) external inStatus(orderId, OrderStatus.Delivered) {
+        Order storage o = orders[orderId];
+        require(msg.sender == o.buyer, "Not the buyer");
+        require(block.timestamp <= o.deliveredAt + CONFIRM_WINDOW, "Too late to dispute");
+        require(verifierCount >= 3, "Need 3 verifiers");
+
+        o.status = OrderStatus.Disputed;
+        disputedAt[orderId] = block.timestamp;
+        emit DisputeRaised(orderId);
+    }
+
+    // approve = true means the driver did deliver
+    function voteOnDispute(uint256 orderId, bool approve)
+        external nonReentrant canVote inStatus(orderId, OrderStatus.Disputed)
     {
-        VoteRecord storage vr = _damageVotes[orderId];
+        (bool decided, bool approved) = _castVote(disputeVotes[orderId], approve);
+        emit VoteCast(orderId, msg.sender, true, approve);
+        if (!decided) return;
 
-        require(vr.aiScoreSubmitted, "Escrow: waiting for AI score");
+        emit VoteDecided(orderId, true, approved);
+        if (approved) _settle(orderId);
+        else _refund(orderId);
+    }
 
-        require(vr.status == VoteStatus.Pending, "Escrow: damage vote already resolved");
-
-        require(!vr.hasVoted[msg.sender], "Escrow: already voted");
-
-        vr.hasVoted[msg.sender] = true;
-
-        if (approve) {
-            vr.approveCount++;
-        } else {
-            vr.rejectCount++;
-        }
-
-        emit VoteCast(orderId, "damage", msg.sender, approve);
-
-        uint256 threshold = _majorityThreshold();
-
-        if (vr.approveCount >= threshold) {
-
-            vr.status = VoteStatus.Approved;
-
-            emit VoteThresholdReached(orderId, "damage", true);
-
-            _executeDamageResolution(orderId, true);
-
-        } else if (vr.rejectCount >= threshold) {
-
-            vr.status = VoteStatus.Rejected;
-
-            emit VoteThresholdReached(orderId, "damage", false);
-
-            _executeDamageResolution(orderId, false);
-        }
-    }*/
-
-    // view order details
-    function getOrder(uint256 orderId)
-        external view returns (Order memory)
+    // Backup if verifiers never reach a decision
+    function resolveStaleDispute(uint256 orderId, bool payDriver)
+        external nonReentrant onlyOwner inStatus(orderId, OrderStatus.Disputed)
     {
+        require(block.timestamp > disputedAt[orderId] + DISPUTE_WINDOW, "Too early");
+        if (payDriver) _settle(orderId);
+        else _refund(orderId);
+    }
+
+    // ---------- AI advice (does not change any result) ----------
+    function submitAIScore(uint256 orderId, bool isDispute, uint256 score) external {
+        require(msg.sender == aiOracle, "Not the AI oracle");
+        require(score <= 100, "Score must be 0-100");
+        if (isDispute) require(orders[orderId].status == OrderStatus.Disputed, "No dispute");
+        else require(delayClaims[orderId].submitted, "No claim");
+
+        Vote storage v = isDispute ? disputeVotes[orderId] : delayVotes[orderId];
+        require(!v.aiScoreSubmitted, "Already submitted");
+        v.aiScore = score;
+        v.aiScoreSubmitted = true;
+        emit AIScoreSubmitted(orderId, isDispute, score);
+    }
+
+    // ---------- Read-only helpers ----------
+    function getOrder(uint256 orderId) external view returns (Order memory) {
         return orders[orderId];
     }
 
-    // driver stats view
-    function getDriverReputation(address driver)
-        external view returns (uint256 score, uint256 total, uint256 late)
+    function getVote(uint256 orderId, bool isDispute)
+        external view returns (uint256 approvals, uint256 rejections, bool decided, uint256 aiScore)
     {
-        return (driverReputation[driver], driverTotalDeliveries[driver], driverLateDeliveries[driver]);
+        Vote storage v = isDispute ? disputeVotes[orderId] : delayVotes[orderId];
+        return (v.approvals, v.rejections, v.decided, v.aiScore);
     }
 
-    // total orders created
-    function totalOrders() external view returns (uint256) {
-        return _nextOrderId;
+    // ---------- Internal helpers (only this contract can call them) ----------
+    // Records one vote; a result needs 2/3 of verifiers (rounded up)
+    function _castVote(Vote storage v, bool approve) private returns (bool decided, bool approved) {
+        require(!v.decided, "Already decided");
+        require(!v.hasVoted[msg.sender], "Already voted");
+        v.hasVoted[msg.sender] = true;
+
+        if (approve) v.approvals++;
+        else v.rejections++;
+
+        uint256 needed = (verifierCount * 2 + 2) / 3;
+        approved = v.approvals >= needed;
+        decided = approved || v.rejections >= needed;
+        v.decided = decided;
     }
 
-    // dispute voting info
-    function getDisputeVoteInfo(uint256 orderId)
-        external view returns (uint256 approveCount, uint256 rejectCount, uint256 aiScore, bool aiSubmitted, VoteStatus status)
-    {
-        VoteRecord storage vr = _disputeVotes[orderId];
+    // Pay seller and driver; a late driver loses 10% of the fee
+    function _settle(uint256 orderId) private {
+        Order storage o = orders[orderId];
+        o.status = OrderStatus.Completed;   // update first, send money after
 
-        return (vr.approveCount, vr.rejectCount, vr.aiCertaintyScore, vr.aiScoreSubmitted, vr.status);
+        uint256 penalty = o.isLate ? (o.deliveryFee * LATE_PENALTY_BPS) / BPS_DENOMINATOR : 0;
+        if (o.isLate) driverLateDeliveries[o.driver]++;   // counted once, here only
+        driverReputation[o.driver]++;
+
+        _send(o.seller, o.price);
+        _send(o.driver, o.deliveryFee - penalty);
+        // Penalty goes back to whoever paid for delivery
+        if (penalty > 0) _send(o.sellerPaysDelivery ? o.seller : o.buyer, penalty);
+
+        emit PaymentsSettled(orderId, o.price, o.deliveryFee - penalty, penalty);
     }
 
-    // damage voting info
-    function getDamageVoteInfo(uint256 orderId)
-        external view returns (uint256 approveCount, uint256 rejectCount, uint256 aiScore, bool aiSubmitted, VoteStatus status)
-    {
-        VoteRecord storage vr = _damageVotes[orderId];
+    // Give everyone back exactly what they put in
+    function _refund(uint256 orderId) private {
+        Order storage o = orders[orderId];
+        o.status = OrderStatus.Cancelled;
 
-        return (vr.approveCount, vr.rejectCount, vr.aiCertaintyScore, vr.aiScoreSubmitted, vr.status);
+        uint256 toBuyer = 0;
+        if (o.buyerPaid) toBuyer = o.price + (o.sellerPaysDelivery ? 0 : o.deliveryFee);
+
+        if (toBuyer > 0) _send(o.buyer, toBuyer);
+        if (o.sellerPaysDelivery) _send(o.seller, o.deliveryFee);
+
+        emit OrderRefunded(orderId);
     }
 
-    // basic exception info
-    function getExceptionBasic(uint256 orderId)
-        external view
-        returns (
-            uint256 _orderId,
-            ExceptionType exceptionType,
-            string memory proofHash,
-            string memory gpsCoordinates,
-            uint256 submittedAt,
-            bool resolved,
-            bool approved
-        )
-    {
-        Exception storage ex = orderExceptions[orderId];
-
-        return (ex.orderId, ex.exceptionType, ex.proofHash, ex.gpsCoordinates, ex.submittedAt, ex.resolved, ex.approved);
-    }
-
-    // exception voting info
-    function getExceptionVote(uint256 orderId)
-        external view
-        returns (
-            uint256 approveCount,
-            uint256 rejectCount,
-            VoteStatus voteStatus,
-            uint256 aiCertaintyScore,
-            bool aiScoreSubmitted
-        )
-    {
-        Exception storage ex = orderExceptions[orderId];
-
-        return (ex.vote.approveCount, ex.vote.rejectCount, ex.vote.status, ex.vote.aiCertaintyScore, ex.vote.aiScoreSubmitted);
-    }
-
-    // calculate 2/3 majority threshold
-    function _majorityThreshold() internal view returns (uint256) {
-        return (verifierCount * MAJORITY_NUMERATOR + MAJORITY_DENOMINATOR - 1)
-               / MAJORITY_DENOMINATOR;
-    }
-
-    // handles payment settlement after delivery confirmation
-    function _settleAllPayments(uint256 orderId) internal {
-
-        Order storage order = orders[orderId];
-
-        uint256 productAmount  = order.productAmount;
-
-        uint256 deliveryAmount = order.deliveryCharge;
-
-        uint256 driverPayout   = deliveryAmount;
-
-        uint256 penaltyRefund  = 0;
-
-        // check if late penalty applies
-        bool penaltyApplies = order.isLate && (
-            order.driverAcceptedPenalty ||
-            (orderExceptions[orderId].resolved && !orderExceptions[orderId].approved)
-        );
-
-        if (penaltyApplies) {
-
-            penaltyRefund = (deliveryAmount * LATE_PENALTY_BPS) / BPS_DENOMINATOR;
-
-            driverPayout  = deliveryAmount - penaltyRefund;
-
-            driverLateDeliveries[order.driver]++;
-        }
-
-        // clear balances before transfer
-        order.productAmount  = 0;
-        order.deliveryCharge = 0;
-
-        order.status         = OrderStatus.Completed;
-
-        // increase driver reputation
-        driverReputation[order.driver] += 1;
-
-        emit ReputationUpdated(order.driver, driverReputation[order.driver]);
-
-        // determine refund recipient
-        address payable penaltyRefundTo = order.deliveryPayer == PaymentPayer.Seller
-            ? order.seller
-            : order.buyer;
-
-        if (productAmount > 0) {
-            order.seller.transfer(productAmount);
-        }
-
-        if (driverPayout > 0) {
-            order.driver.transfer(driverPayout);
-        }
-
-        if (penaltyRefund > 0) {
-            penaltyRefundTo.transfer(penaltyRefund);
-
-            emit LatePenaltyApplied(orderId, penaltyRefund, penaltyRefundTo);
-        }
-
-        emit PaymentsSettled(orderId, productAmount, driverPayout, penaltyRefund, penaltyRefundTo);
-    }
-
-    // executes dispute resolution
-    function _executeDisputeRelease(uint256 orderId, bool releaseToDriver) internal {
-
-        Order storage order = orders[orderId];
-
-        if (releaseToDriver) {
-
-            order.status = OrderStatus.Confirmed;
-
-            _settleAllPayments(orderId);
-
-        } else {
-
-            uint256 totalRefund = order.productAmount + order.deliveryCharge;
-
-            order.productAmount  = 0;
-
-            order.deliveryCharge = 0;
-
-            order.status         = OrderStatus.Cancelled;
-
-            order.buyer.transfer(totalRefund);
-        }
-
-        emit DisputeResolved(orderId, releaseToDriver);
-    }
-
-  /*  // executes damage claim resolution
-    function _executeDamageResolution(uint256 orderId, bool damageConfirmed) internal {
-
-        Order storage order = orders[orderId];
-
-        if (damageConfirmed) {
-
-            uint256 refund = order.productAmount;
-
-            order.productAmount = 0;
-
-            order.status        = OrderStatus.Completed;
-
-            order.buyer.transfer(refund);
-
-        } else {
-
-            uint256 sellerPay = order.productAmount;
-
-            order.productAmount = 0;
-
-            order.status        = OrderStatus.Completed;
-
-            order.seller.transfer(sellerPay);
-        }
-
-        emit DamageResolved(orderId, damageConfirmed);
-    }*/
-
-    // prevents direct ETH transfers to contract
-    receive() external payable {
-        revert("Escrow: use createOrder() to fund");
+    // Sends ETH and cancels the whole action if it fails
+    function _send(address payable to, uint256 amount) private {
+        (bool ok, ) = to.call{value: amount}("");
+        require(ok, "Payment failed");
     }
 }
